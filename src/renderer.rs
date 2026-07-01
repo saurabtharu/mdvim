@@ -6,18 +6,28 @@ use ratatui::{
     text::{Line, Span, Text},
 };
 
+use crate::app::{App, SelectionRange};
 use crate::syntax::{get_highlighter, highlight_line};
 use syntect::easy::HighlightLines;
 
-use crate::app::SelectionRange;
+pub struct PlacedImage {
+    pub line: usize,
+    pub url: String,
+}
+
+pub struct RenderedMarkdown {
+    pub text: Text<'static>,
+    pub images: Vec<PlacedImage>,
+}
 
 pub fn markdown_to_ratatui(
     md: &str,
     theme_name: &str,
     selection: Option<SelectionRange>,
     scroll_offset: u16,
-    _area_rect: ratatui::layout::Rect,
-) -> Text<'static> {
+    preview_area: ratatui::layout::Rect,
+    app: &mut App,
+) -> RenderedMarkdown {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
@@ -49,7 +59,11 @@ pub fn markdown_to_ratatui(
     let mut in_list = false;
     let mut list_depth: usize = 0;
     let mut link_url = String::new();
+    let mut in_image = false;
+    let mut image_alt = String::new();
+    let mut placed_images: Vec<PlacedImage> = Vec::new();
     let mut current_highlighter: Option<HighlightLines<'static>> = None;
+    let max_image_width = preview_area.width.saturating_sub(2);
 
     // Table state
     let mut in_table = false;
@@ -278,29 +292,74 @@ pub fn markdown_to_ratatui(
 
             // Images
             MdEvent::Start(Tag::Image { dest_url, .. }) => {
-                let image_span =
-                    Span::styled("🖼️  ", Style::default().fg(Color::Rgb(255, 182, 193)));
+                link_url = dest_url.to_string();
                 if in_table {
+                    let image_span =
+                        Span::styled("🖼️  ", Style::default().fg(Color::Rgb(255, 182, 193)));
                     current_cell.push(image_span);
                 } else {
-                    spans.push(image_span);
+                    in_image = true;
+                    image_alt.clear();
                 }
-                link_url = dest_url.to_string();
             }
 
             MdEvent::End(TagEnd::Image) => {
-                if !link_url.is_empty() {
-                    let url_span = Span::styled(
-                        format!(" ({})", link_url),
-                        Style::default()
-                            .fg(Color::Rgb(135, 206, 250))
-                            .add_modifier(Modifier::DIM),
-                    );
-                    if in_table {
+                if in_table {
+                    if !link_url.is_empty() {
+                        let url_span = Span::styled(
+                            format!(" ({})", link_url),
+                            Style::default()
+                                .fg(Color::Rgb(135, 206, 250))
+                                .add_modifier(Modifier::DIM),
+                        );
                         current_cell.push(url_span);
-                    } else {
-                        spans.push(url_span);
+                        link_url.clear();
                     }
+                } else if in_image {
+                    in_image = false;
+                    if let Some(protocol) = app.load_image(&link_url, max_image_width) {
+                        let size = protocol.area();
+                        let line = lines.len();
+                        for _ in 0..size.height {
+                            lines.push(Line::default());
+                        }
+                        placed_images.push(PlacedImage {
+                            line,
+                            url: link_url.clone(),
+                        });
+                        let caption = if image_alt.is_empty() {
+                            format!("🖼️  {}", link_url)
+                        } else {
+                            format!("🖼️  {} ({})", image_alt, link_url)
+                        };
+                        lines.push(Line::from(Span::styled(
+                            caption,
+                            Style::default()
+                                .fg(Color::Rgb(135, 206, 250))
+                                .add_modifier(Modifier::DIM),
+                        )));
+                        lines.push(Line::default());
+                    } else {
+                        let mut fallback = vec![Span::styled(
+                            "🖼️  ",
+                            Style::default().fg(Color::Rgb(255, 182, 193)),
+                        )];
+                        if !image_alt.is_empty() {
+                            fallback.push(Span::raw(image_alt.clone()));
+                        }
+                        fallback.push(Span::styled(
+                            format!(" ({})", link_url),
+                            Style::default()
+                                .fg(Color::Rgb(135, 206, 250))
+                                .add_modifier(Modifier::DIM),
+                        ));
+                        if !spans.is_empty() {
+                            lines.push(Line::from(spans.drain(..).collect::<Vec<_>>()));
+                        }
+                        lines.push(Line::from(fallback));
+                        lines.push(Line::default());
+                    }
+                    image_alt.clear();
                     link_url.clear();
                 }
             }
@@ -314,7 +373,9 @@ pub fn markdown_to_ratatui(
 
             // Text
             MdEvent::Text(text) => {
-                if in_code_block {
+                if in_image && !in_table {
+                    image_alt.push_str(&text);
+                } else if in_code_block {
                     for line in text.split('\n') {
                         if !spans.is_empty() {
                             lines.push(Line::from(spans.drain(..).collect::<Vec<_>>()));
@@ -672,7 +733,10 @@ pub fn markdown_to_ratatui(
         }
     }
 
-    Text::from(lines)
+    RenderedMarkdown {
+        text: Text::from(lines),
+        images: placed_images,
+    }
 }
 
 fn render_table(

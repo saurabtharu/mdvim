@@ -4,6 +4,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
 };
+use ratatui_image::Image;
 
 use crate::app::{App, FocusedPane};
 use crate::renderer::markdown_to_ratatui;
@@ -37,14 +38,20 @@ pub fn render_ui(f: &mut Frame, app: &mut App) {
     }
 
     let preview_area = chunks[if app.show_tree { 1 } else { 0 }];
+    let markdown = app.markdown.clone();
+    let theme = app.current_theme.clone();
+    let selection = app.selection;
+    let scroll_offset = app.scroll_offset;
     let rendered = markdown_to_ratatui(
-        &app.markdown,
-        &app.current_theme,
-        app.selection,
-        app.scroll_offset,
+        &markdown,
+        &theme,
+        selection,
+        scroll_offset,
         preview_area,
+        app,
     );
-    let line_count = rendered.lines.len() as u16;
+    let line_count = rendered.text.lines.len() as u16;
+    let image_max_width = preview_area.width.saturating_sub(2);
 
     let viewport_height = if app.show_tree {
         chunks[1].height.saturating_sub(2)
@@ -72,10 +79,12 @@ pub fn render_ui(f: &mut Frame, app: &mut App) {
         );
     }
 
-    let preview = Paragraph::new(rendered)
-        .block(preview_block)
+    let preview = Paragraph::new(rendered.text)
+        .block(preview_block.clone())
         .scroll((app.scroll_offset, 0))
         .wrap(ratatui::widgets::Wrap { trim: false });
+
+    let preview_inner = preview_block.inner(preview_area);
 
     if app.show_tree {
         let items: Vec<ListItem> = app
@@ -120,8 +129,10 @@ pub fn render_ui(f: &mut Frame, app: &mut App) {
 
         f.render_stateful_widget(list, chunks[0], &mut state);
         f.render_widget(preview, chunks[1]);
+        render_images(f, app, &rendered.images, preview_inner, image_max_width);
     } else {
         f.render_widget(preview, chunks[0]);
+        render_images(f, app, &rendered.images, preview_inner, image_max_width);
     }
 
     // Render theme selection popup
@@ -156,6 +167,33 @@ pub fn render_ui(f: &mut Frame, app: &mut App) {
         );
 
         f.render_stateful_widget(list, area, &mut app.theme_list_state);
+    }
+}
+
+fn render_images(
+    f: &mut Frame,
+    app: &App,
+    images: &[crate::renderer::PlacedImage],
+    inner: Rect,
+    max_width: u16,
+) {
+    for placed in images {
+        let Some(protocol) = app.cached_image(&placed.url, max_width) else {
+            continue;
+        };
+        let y = placed.line as i16 - app.scroll_offset as i16;
+        let img_area = protocol.area();
+        let height = img_area.height as i16;
+        if y + height <= 0 || y >= inner.height as i16 || y < 0 {
+            continue;
+        }
+        let rect = Rect {
+            x: inner.x,
+            y: inner.y + y as u16,
+            width: inner.width.min(img_area.width),
+            height: img_area.height.min(inner.height.saturating_sub(y as u16)),
+        };
+        f.render_widget(Image::new(protocol), rect);
     }
 }
 

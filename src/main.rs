@@ -1,4 +1,5 @@
 mod app;
+mod images;
 mod renderer;
 mod syntax;
 mod ui;

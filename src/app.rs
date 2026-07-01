@@ -1,7 +1,12 @@
 use arboard::Clipboard;
 use ratatui::widgets::ListState;
+use ratatui_image::{picker::Picker, protocol::Protocol};
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use crate::images::ImageCache;
 
 #[derive(Clone, Copy, Debug)]
 pub struct SelectionRange {
@@ -52,6 +57,12 @@ pub struct App {
     // Clipboard
     #[allow(dead_code)] // Keep it for now even if only used in methods
     pub clipboard: Option<Clipboard>,
+
+    /// Terminal image protocol picker (Kitty, iTerm2, Sixel, or half-blocks fallback).
+    pub image_picker: Picker,
+    pub image_cache: ImageCache,
+    /// Path of the markdown file being viewed (for resolving relative image paths).
+    pub current_file: Option<PathBuf>,
 }
 
 impl App {
@@ -77,8 +88,11 @@ impl App {
             a_name.cmp(&b_name)
         });
 
+        let readme = PathBuf::from("README.md");
         let markdown =
-            fs::read_to_string("README.md").unwrap_or_else(|_| "No README.md found".to_string());
+            fs::read_to_string(&readme).unwrap_or_else(|_| "No README.md found".to_string());
+        let image_picker = Picker::from_query_stdio()
+            .unwrap_or_else(|_| Picker::from_fontsize((10, 20)));
 
         Self {
             files,
@@ -101,7 +115,20 @@ impl App {
             theme_list_state: ListState::default(),
             selection: None,
             clipboard: Clipboard::new().ok(),
+            image_picker,
+            image_cache: ImageCache::new(),
+            current_file: readme.exists().then_some(readme),
         }
+    }
+
+    pub fn load_image(&mut self, url: &str, max_width: u16) -> Option<&Protocol> {
+        let current_file = self.current_file.as_deref();
+        self.image_cache
+            .load(&self.image_picker, url, max_width, current_file)
+    }
+
+    pub fn cached_image(&self, url: &str, max_width: u16) -> Option<&Protocol> {
+        self.image_cache.get(url, max_width)
     }
 
     pub fn selected_file(&self) -> Option<&PathBuf> {
@@ -212,14 +239,18 @@ impl App {
     }
 
     pub fn open_selected_file(&mut self) {
-        if let Some(file) = self.selected_file() {
-            if file.is_file() {
-                self.markdown =
-                    fs::read_to_string(file).unwrap_or_else(|_| "Unable to read file".to_string());
-                self.scroll_offset = 0;
-                // After opening a file, shift focus to the preview.
-                self.focus_preview();
-            }
+        let file_to_open = self
+            .selected_file()
+            .filter(|f| f.is_file())
+            .cloned();
+        if let Some(file) = file_to_open {
+            self.markdown =
+                fs::read_to_string(&file).unwrap_or_else(|_| "Unable to read file".to_string());
+            self.current_file = Some(file);
+            self.image_cache.clear();
+            self.scroll_offset = 0;
+            // After opening a file, shift focus to the preview.
+            self.focus_preview();
         }
         self.last_key = None;
     }
@@ -362,10 +393,134 @@ impl App {
     }
 
     pub fn copy_selection(&mut self) {
-        if let Some(cb) = &mut self.clipboard {
-            if self.selection.is_some() {
-                let _ = cb.set_text("Selection copied! (Placeholder)");
+        if let Some(text) = self.get_selected_text() {
+            let mut copied = false;
+
+            // Check if running on Wayland and try wl-copy first
+            if std::env::var("WAYLAND_DISPLAY").is_ok() {
+                if self.copy_to_system_clipboard_fallback(&text) {
+                    copied = true;
+                }
+            }
+
+            // Try arboard if not copied yet
+            if !copied {
+                if let Some(cb) = &mut self.clipboard {
+                    if cb.set_text(&text).is_ok() {
+                        copied = true;
+                    }
+                }
+            }
+
+            // Fallback to other system tools if arboard also failed/was skipped
+            if !copied {
+                self.copy_to_system_clipboard_fallback(&text);
             }
         }
+    }
+
+    fn get_selected_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        let (start_col, start_row) = sel.start;
+        let (end_col, end_row) = sel.end;
+
+        // Normalize
+        let (s_col, s_row, e_col, e_row) =
+            if start_row < end_row || (start_row == end_row && start_col <= end_col) {
+                (start_col, start_row, end_col, end_row)
+            } else {
+                (end_col, end_row, start_col, start_row)
+            };
+
+        let lines: Vec<&str> = self.markdown.lines().collect();
+        let mut result = String::new();
+
+        // Scroll offset is handled in the UI/Renderer for display, but user selects VISUAL rows.
+        // We receive VISUAL rows in `start_selection` and `update_selection`.
+        // We passed `rel_row` which was `mouse.row - 1`.
+        // The renderer calculated `start_line_idx = s_row + scroll_offset`
+        // So we must do the same here.
+
+        let start_line_idx = (s_row as usize).saturating_add(self.scroll_offset as usize);
+        let end_line_idx = (e_row as usize).saturating_add(self.scroll_offset as usize);
+
+        for (i, line) in lines.iter().enumerate() {
+            if i >= start_line_idx && i <= end_line_idx {
+                let len = line.chars().count();
+                // Determine range for this line
+                // Note: s_col is visual column. Markdown chars might be wide?
+                // For simplified text selection, we assume 1 char = 1 col for string slicing,
+                // which might be slightly off for CJK but "good enough" for now.
+
+                let start = if i == start_line_idx {
+                    s_col as usize
+                } else {
+                    0
+                };
+                let end = if i == end_line_idx {
+                    e_col as usize
+                } else {
+                    len
+                };
+
+                let start = start.min(len);
+                let end = end.min(len);
+
+                if start < end {
+                    let chunk: String = line.chars().skip(start).take(end - start).collect();
+                    result.push_str(&chunk);
+                }
+
+                // Add newline if not the last line of selection
+                if i < end_line_idx {
+                    result.push('\n');
+                }
+            }
+        }
+
+        if result.is_empty() {
+            None
+        } else {
+            Some(result)
+        }
+    }
+
+    fn copy_to_system_clipboard_fallback(&self, text: &str) -> bool {
+        // Try wl-copy (Wayland)
+        if let Ok(mut child) = Command::new("wl-copy").stdin(Stdio::piped()).spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                if stdin.write_all(text.as_bytes()).is_ok() {
+                    let _ = child.wait();
+                    return true;
+                }
+            }
+        }
+
+        // Try xclip (X11)
+        if let Ok(mut child) = Command::new("xclip")
+            .arg("-selection")
+            .arg("clipboard")
+            .stdin(Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                if stdin.write_all(text.as_bytes()).is_ok() {
+                    let _ = child.wait();
+                    return true;
+                }
+            }
+        }
+
+        // Try pbcopy (macOS)
+        if let Ok(mut child) = Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
+            if let Some(mut stdin) = child.stdin.take() {
+                if stdin.write_all(text.as_bytes()).is_ok() {
+                    let _ = child.wait();
+                    return true;
+                }
+            }
+        }
+
+        false
     }
 }
