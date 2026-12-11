@@ -1,12 +1,17 @@
 use arboard::Clipboard;
 use ratatui::widgets::ListState;
 use ratatui_image::{picker::Picker, protocol::Protocol};
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::images::ImageCache;
+use crate::tree::{
+    TreeNode, TreeOptions, VisibleNode, build_roots, collect_expanded, expand_to_path, find_node,
+    find_node_mut, flatten, is_markdown_path, restore_expanded, walk_matches,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct SelectionRange {
@@ -22,7 +27,24 @@ pub enum FocusedPane {
 }
 
 pub struct App {
-    pub files: Vec<PathBuf>,
+    /// Directory the tree is rooted at (canonicalized).
+    pub root_dir: PathBuf,
+    /// Lazily-loaded tree model; only expanded dirs have children loaded.
+    pub tree_roots: Vec<TreeNode>,
+    /// Flattened rows currently shown in the tree (or search results).
+    pub visible: Vec<VisibleNode>,
+    /// First visible row index, updated by the UI after each draw (for mouse).
+    pub tree_scroll_offset: usize,
+    pub show_hidden: bool,
+    pub markdown_only: bool,
+    /// `/` search/filter prompt state.
+    pub search_active: bool,
+    pub search_query: String,
+    pre_search_path: Option<PathBuf>,
+    /// `?` help popup.
+    pub show_help: bool,
+    /// Transient message shown in the footer (errors, confirmations).
+    pub status_message: Option<String>,
     pub selected: usize,
     pub markdown: String,
     pub show_tree: bool,
@@ -67,36 +89,63 @@ pub struct App {
 
 impl App {
     pub fn new() -> Self {
-        let mut files: Vec<PathBuf> = fs::read_dir(".")
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .collect();
+        Self::new_with_path(None)
+    }
 
-        // Sort files by name (case-insensitive)
-        files.sort_by(|a, b| {
-            let a_name = a
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_lowercase();
-            let b_name = b
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_lowercase();
-            a_name.cmp(&b_name)
-        });
+    /// Start from an optional CLI path: a directory roots the tree there,
+    /// a file is opened with its ancestors expanded (tree rooted at cwd).
+    pub fn new_with_path(arg: Option<PathBuf>) -> Self {
+        let cwd = fs::canonicalize(".").unwrap_or_else(|_| PathBuf::from("."));
+        let mut status_message: Option<String> = None;
+        let (root_dir, initial_file) = match &arg {
+            Some(p) if p.is_dir() => {
+                let root = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+                let initial = find_readme(&root);
+                (root, initial)
+            }
+            Some(p) if p.is_file() => {
+                let file = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+                (cwd, Some(file))
+            }
+            Some(p) => {
+                status_message = Some(format!("Not found: {}", p.display()));
+                (cwd.clone(), find_readme(&cwd))
+            }
+            None => (cwd.clone(), find_readme(&cwd)),
+        };
 
-        let readme = PathBuf::from("README.md");
-        let markdown =
-            fs::read_to_string(&readme).unwrap_or_else(|_| "No README.md found".to_string());
+        let options = TreeOptions::default();
+        let mut tree_roots = build_roots(&root_dir, options);
+        if let Some(file) = &initial_file {
+            expand_to_path(&mut tree_roots, file, options);
+        }
+        let mut visible = Vec::new();
+        flatten(&tree_roots, &mut visible);
+        let selected = initial_file
+            .as_ref()
+            .and_then(|f| visible.iter().position(|n| &n.path == f))
+            .unwrap_or(0);
+        let markdown = match &initial_file {
+            Some(f) => fs::read_to_string(f).unwrap_or_else(|_| "Unable to read file".to_string()),
+            None => "No README.md found.\n\nUse the tree (Enter/l) to expand a folder and open a file, or press `?` for help."
+                .to_string(),
+        };
         let image_picker = Picker::from_query_stdio()
             .unwrap_or_else(|_| Picker::from_fontsize((10, 20)));
 
         Self {
-            files,
-            selected: 0,
+            root_dir,
+            tree_roots,
+            visible,
+            tree_scroll_offset: 0,
+            show_hidden: false,
+            markdown_only: false,
+            search_active: false,
+            search_query: String::new(),
+            pre_search_path: None,
+            show_help: false,
+            status_message,
+            selected,
             markdown,
             show_tree: true,
             scroll_offset: 0,
@@ -117,7 +166,7 @@ impl App {
             clipboard: Clipboard::new().ok(),
             image_picker,
             image_cache: ImageCache::new(),
-            current_file: readme.exists().then_some(readme),
+            current_file: initial_file,
         }
     }
 
@@ -131,8 +180,155 @@ impl App {
         self.image_cache.get(url, max_width)
     }
 
-    pub fn selected_file(&self) -> Option<&PathBuf> {
-        self.files.get(self.selected)
+    pub fn tree_options(&self) -> TreeOptions {
+        TreeOptions {
+            show_hidden: self.show_hidden,
+            markdown_only: self.markdown_only,
+        }
+    }
+
+    pub fn selected_node(&self) -> Option<&VisibleNode> {
+        self.visible.get(self.selected)
+    }
+
+    pub fn selected_path(&self) -> Option<&PathBuf> {
+        self.selected_node().map(|n| &n.path)
+    }
+
+    /// Path of the open file relative to the tree root, for titles/footers.
+    pub fn current_file_display(&self) -> String {
+        match &self.current_file {
+            Some(f) => f
+                .strip_prefix(&self.root_dir)
+                .unwrap_or(f)
+                .display()
+                .to_string(),
+            None => "Markdown Preview".to_string(),
+        }
+    }
+
+    /// Rebuild the flattened visible rows from the tree (or search results).
+    pub fn rebuild_visible(&mut self) {
+        if self.search_active && !self.search_query.is_empty() {
+            let mut out = Vec::new();
+            walk_matches(
+                &self.root_dir.clone(),
+                &self.search_query.clone(),
+                self.tree_options(),
+                &mut out,
+            );
+            self.visible = out;
+        } else {
+            let mut out = Vec::new();
+            flatten(&self.tree_roots, &mut out);
+            self.visible = out;
+        }
+        if self.selected >= self.visible.len() {
+            self.selected = self.visible.len().saturating_sub(1);
+        }
+    }
+
+    fn select_visible_path(&mut self, path: &Path) {
+        if let Some(pos) = self.visible.iter().position(|n| n.path == path) {
+            self.selected = pos;
+        }
+    }
+
+    /// Expand ancestors of `path`, rebuild, and select it in the tree.
+    pub fn reveal_path(&mut self, path: &Path) {
+        let options = self.tree_options();
+        expand_to_path(&mut self.tree_roots, path, options);
+        self.rebuild_visible();
+        self.select_visible_path(path);
+    }
+
+    /// Rescan the tree, preserving expanded folders and the selection.
+    pub fn reload_tree(&mut self) {
+        let selected_path = self.selected_path().cloned();
+        let mut expanded = HashSet::new();
+        collect_expanded(&self.tree_roots, &mut expanded);
+        self.tree_roots = build_roots(&self.root_dir.clone(), self.tree_options());
+        restore_expanded(&mut self.tree_roots, &expanded, self.tree_options());
+        self.rebuild_visible();
+        if let Some(p) = &selected_path {
+            self.select_visible_path(p);
+        }
+        self.status_message = Some("Tree refreshed".to_string());
+        self.last_key = None;
+    }
+
+    pub fn toggle_hidden(&mut self) {
+        self.show_hidden = !self.show_hidden;
+        self.reload_tree();
+        self.status_message = Some(if self.show_hidden {
+            "Showing hidden files".to_string()
+        } else {
+            "Hiding hidden files".to_string()
+        });
+    }
+
+    pub fn toggle_markdown_only(&mut self) {
+        self.markdown_only = !self.markdown_only;
+        self.reload_tree();
+        self.status_message = Some(if self.markdown_only {
+            "Markdown files only".to_string()
+        } else {
+            "Showing all files".to_string()
+        });
+    }
+
+    // --- Search (`/`) -------------------------------------------------
+
+    pub fn start_search(&mut self) {
+        if !self.show_tree {
+            self.toggle_tree();
+        }
+        self.focus_tree();
+        self.pre_search_path = self.selected_path().cloned();
+        self.search_active = true;
+        self.search_query.clear();
+        self.rebuild_visible();
+    }
+
+    pub fn cancel_search(&mut self) {
+        self.search_active = false;
+        self.search_query.clear();
+        let prev = self.pre_search_path.take();
+        self.rebuild_visible();
+        if let Some(p) = &prev {
+            self.select_visible_path(p);
+        }
+        self.last_key = None;
+    }
+
+    pub fn push_search_char(&mut self, c: char) {
+        self.search_query.push(c);
+        self.selected = 0;
+        self.rebuild_visible();
+    }
+
+    pub fn pop_search_char(&mut self) {
+        self.search_query.pop();
+        self.selected = 0;
+        self.rebuild_visible();
+    }
+
+    /// Jump to the selected search result: reveal it in the tree and open it.
+    pub fn confirm_search(&mut self) {
+        let Some(path) = self.selected_path().cloned() else {
+            self.cancel_search();
+            return;
+        };
+        let is_file = path.is_file();
+        self.search_active = false;
+        self.search_query.clear();
+        self.pre_search_path = None;
+        self.reveal_path(&path);
+        if is_file {
+            self.load_file(&path);
+            self.focus_preview();
+        }
+        self.last_key = None;
     }
 
     pub fn toggle_tree(&mut self) {
@@ -202,7 +398,7 @@ impl App {
     }
 
     pub fn next_file(&mut self) {
-        if self.selected + 1 < self.files.len() {
+        if self.selected + 1 < self.visible.len() {
             self.selected += 1;
         }
         self.last_key = None;
@@ -212,6 +408,28 @@ impl App {
         if self.selected > 0 {
             self.selected -= 1;
         }
+        self.last_key = None;
+    }
+
+    pub fn tree_page_down(&mut self, amount: usize) {
+        if !self.visible.is_empty() {
+            self.selected = (self.selected + amount).min(self.visible.len() - 1);
+        }
+        self.last_key = None;
+    }
+
+    pub fn tree_page_up(&mut self, amount: usize) {
+        self.selected = self.selected.saturating_sub(amount);
+        self.last_key = None;
+    }
+
+    pub fn tree_to_top(&mut self) {
+        self.selected = 0;
+        self.last_key = None;
+    }
+
+    pub fn tree_to_bottom(&mut self) {
+        self.selected = self.visible.len().saturating_sub(1);
         self.last_key = None;
     }
 
