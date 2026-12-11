@@ -196,11 +196,7 @@ fn main() -> Result<(), io::Error> {
                             // Check if clicking near divider for resizing
                             let mut is_dragging = false;
                             if divider_x > 0 {
-                                let diff = if col > divider_x {
-                                    col - divider_x
-                                } else {
-                                    divider_x - col
-                                };
+                                let diff = col.abs_diff(divider_x);
                                 if diff <= 1 {
                                     app.begin_divider_drag();
                                     is_dragging = true;

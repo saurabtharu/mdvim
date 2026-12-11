@@ -293,9 +293,9 @@ impl App {
         // Check if clicking on a file
         if let Some(index) = self.get_file_index_at_row(row, tree_start_row) {
             // Check for double-click (within 500ms and same file)
-            if let Some(last_time) = self.last_click_time {
-                if let Some(last_file) = self.last_clicked_file {
-                    if last_file == index && current_time_ms.saturating_sub(last_time) < 500 {
+            if let Some(last_time) = self.last_click_time
+                && let Some(last_file) = self.last_clicked_file
+                    && last_file == index && current_time_ms.saturating_sub(last_time) < 500 {
                         // Double-click detected
                         self.select_file_by_index(index);
                         self.open_selected_file();
@@ -303,8 +303,6 @@ impl App {
                         self.last_clicked_file = None;
                         return true; // File was opened
                     }
-                }
-            }
 
             // Single click - select file
             self.select_file_by_index(index);
@@ -366,11 +364,10 @@ impl App {
     }
 
     pub fn confirm_theme_selection(&mut self) {
-        if let Some(i) = self.theme_list_state.selected() {
-            if let Some(theme) = self.available_themes.get(i) {
+        if let Some(i) = self.theme_list_state.selected()
+            && let Some(theme) = self.available_themes.get(i) {
                 self.current_theme = theme.clone();
             }
-        }
         self.show_theme_list = false;
     }
 
@@ -397,20 +394,17 @@ impl App {
             let mut copied = false;
 
             // Check if running on Wayland and try wl-copy first
-            if std::env::var("WAYLAND_DISPLAY").is_ok() {
-                if self.copy_to_system_clipboard_fallback(&text) {
+            if std::env::var("WAYLAND_DISPLAY").is_ok()
+                && self.copy_to_system_clipboard_fallback(&text) {
                     copied = true;
                 }
-            }
 
             // Try arboard if not copied yet
-            if !copied {
-                if let Some(cb) = &mut self.clipboard {
-                    if cb.set_text(&text).is_ok() {
+            if !copied
+                && let Some(cb) = &mut self.clipboard
+                    && cb.set_text(&text).is_ok() {
                         copied = true;
                     }
-                }
-            }
 
             // Fallback to other system tools if arboard also failed/was skipped
             if !copied {
@@ -487,14 +481,12 @@ impl App {
 
     fn copy_to_system_clipboard_fallback(&self, text: &str) -> bool {
         // Try wl-copy (Wayland)
-        if let Ok(mut child) = Command::new("wl-copy").stdin(Stdio::piped()).spawn() {
-            if let Some(mut stdin) = child.stdin.take() {
-                if stdin.write_all(text.as_bytes()).is_ok() {
+        if let Ok(mut child) = Command::new("wl-copy").stdin(Stdio::piped()).spawn()
+            && let Some(mut stdin) = child.stdin.take()
+                && stdin.write_all(text.as_bytes()).is_ok() {
                     let _ = child.wait();
                     return true;
                 }
-            }
-        }
 
         // Try xclip (X11)
         if let Ok(mut child) = Command::new("xclip")
@@ -502,24 +494,19 @@ impl App {
             .arg("clipboard")
             .stdin(Stdio::piped())
             .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                if stdin.write_all(text.as_bytes()).is_ok() {
+            && let Some(mut stdin) = child.stdin.take()
+                && stdin.write_all(text.as_bytes()).is_ok() {
                     let _ = child.wait();
                     return true;
                 }
-            }
-        }
 
         // Try pbcopy (macOS)
-        if let Ok(mut child) = Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
-            if let Some(mut stdin) = child.stdin.take() {
-                if stdin.write_all(text.as_bytes()).is_ok() {
+        if let Ok(mut child) = Command::new("pbcopy").stdin(Stdio::piped()).spawn()
+            && let Some(mut stdin) = child.stdin.take()
+                && stdin.write_all(text.as_bytes()).is_ok() {
                     let _ = child.wait();
                     return true;
                 }
-            }
-        }
 
         false
     }

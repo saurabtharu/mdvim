@@ -61,7 +61,7 @@ impl ImageCache {
         current_file: Option<&Path>,
     ) -> Option<&Protocol> {
         let key = (url.to_string(), max_width);
-        if !self.entries.contains_key(&key) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.entries.entry(key) {
             let path = resolve_image_path(url, current_file)?;
             let dyn_img = image::ImageReader::open(&path).ok()?.decode().ok()?;
             let bounds = Rect {
@@ -77,7 +77,7 @@ impl ImageCache {
                     Resize::Fit(Some(FilterType::Lanczos3)),
                 )
                 .ok()?;
-            self.entries.insert(key, protocol);
+            e.insert(protocol);
         }
         self.entries.get(&(url.to_string(), max_width))
     }

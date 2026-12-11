@@ -13,7 +13,7 @@ pub fn render_ui(f: &mut Frame, app: &mut App) {
     let area = f.area();
 
     let chunks = if app.show_tree {
-        let tree = app.tree_width_percentage.min(80).max(10);
+        let tree = app.tree_width_percentage.clamp(10, 80);
         let preview = 100u16.saturating_sub(tree);
         Layout::default()
             .direction(Direction::Horizontal)

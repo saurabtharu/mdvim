@@ -133,7 +133,7 @@ pub fn markdown_to_ratatui(
             MdEvent::End(TagEnd::Heading(_)) => {
                 in_heading = false;
                 if !spans.is_empty() {
-                    lines.push(Line::from(spans.drain(..).collect::<Vec<_>>()));
+                    lines.push(Line::from(std::mem::take(&mut spans)));
 
                     if heading_level == 1 {
                         lines.push(Line::from(vec![Span::styled(
@@ -233,7 +233,7 @@ pub fn markdown_to_ratatui(
                         Span::raw(indent),
                         Span::styled(" • ", Style::default().fg(color)),
                     ];
-                    item_spans.extend(spans.drain(..));
+                    item_spans.append(&mut spans);
                     lines.push(Line::from(item_spans));
                 }
             }
@@ -255,7 +255,7 @@ pub fn markdown_to_ratatui(
 
             MdEvent::End(TagEnd::BlockQuote(_)) => {
                 if !spans.is_empty() {
-                    let quote_text: Vec<Span> = spans.drain(..).collect();
+                    let quote_text: Vec<Span> = std::mem::take(&mut spans);
                     let mut quote_line = vec![Span::styled(
                         " ┃ ",
                         Style::default()
@@ -354,7 +354,7 @@ pub fn markdown_to_ratatui(
                                 .add_modifier(Modifier::DIM),
                         ));
                         if !spans.is_empty() {
-                            lines.push(Line::from(spans.drain(..).collect::<Vec<_>>()));
+                            lines.push(Line::from(std::mem::take(&mut spans)));
                         }
                         lines.push(Line::from(fallback));
                         lines.push(Line::default());
@@ -366,7 +366,7 @@ pub fn markdown_to_ratatui(
 
             MdEvent::End(TagEnd::Paragraph) => {
                 if !spans.is_empty() && !in_list && !in_table {
-                    lines.push(Line::from(spans.drain(..).collect::<Vec<_>>()));
+                    lines.push(Line::from(std::mem::take(&mut spans)));
                     lines.push(Line::default());
                 }
             }
@@ -378,7 +378,7 @@ pub fn markdown_to_ratatui(
                 } else if in_code_block {
                     for line in text.split('\n') {
                         if !spans.is_empty() {
-                            lines.push(Line::from(spans.drain(..).collect::<Vec<_>>()));
+                            lines.push(Line::from(std::mem::take(&mut spans)));
                         }
 
                         let mut line_spans =
@@ -515,7 +515,7 @@ pub fn markdown_to_ratatui(
             }
             MdEvent::DisplayMath(text) => {
                 if !spans.is_empty() {
-                    lines.push(Line::from(spans.drain(..).collect::<Vec<_>>()));
+                    lines.push(Line::from(std::mem::take(&mut spans)));
                 }
                 lines.push(Line::default());
                 lines.push(Line::from(Span::styled(
@@ -555,7 +555,7 @@ pub fn markdown_to_ratatui(
                 if in_table {
                     current_cell.push(Span::raw(" "));
                 } else if !spans.is_empty() {
-                    lines.push(Line::from(spans.drain(..).collect::<Vec<_>>()));
+                    lines.push(Line::from(std::mem::take(&mut spans)));
                 }
             }
 
@@ -791,11 +791,11 @@ fn render_table(
             .fg(Color::Rgb(255, 182, 193))
             .add_modifier(Modifier::BOLD);
 
-        for i in 0..col_count {
+        for (i, &col_width) in col_widths.iter().enumerate().take(col_count) {
             let cell = headers.get(i).cloned().unwrap_or_default();
             let mut formatted = format_cell_spans(
                 &cell,
-                col_widths[i],
+                col_width,
                 alignments.get(i).unwrap_or(&Alignment::None),
             );
             for span in &mut formatted {
@@ -826,11 +826,11 @@ fn render_table(
     // Rows - must match header line indentation
     for row in rows {
         let mut row_line: Vec<Span<'static>> = vec![Span::raw("  ")];
-        for i in 0..col_count {
+        for (i, &col_width) in col_widths.iter().enumerate().take(col_count) {
             let cell = row.get(i).cloned().unwrap_or_default();
             let formatted = format_cell_spans(
                 &cell,
-                col_widths[i],
+                col_width,
                 alignments.get(i).unwrap_or(&Alignment::None),
             );
             row_line.extend(formatted);
